@@ -1,0 +1,607 @@
+/**
+ * BedrockAdapter — Bedrock Edition protocol implementation
+ * 
+ * This adapter wraps bedrock-protocol and translates GameAdapter intents
+ * into Bedrock Edition packets.
+ * 
+ * CONTRIBUTORS: This is where the work happens. Each method needs to:
+ *   1. Read the corresponding JavaAdapter method to understand the INTENT
+ *   2. Find the equivalent Bedrock packet in Mojang's protocol docs
+ *      (https://github.com/Mojang/bedrock-protocol-docs)
+ *   3. Implement the translation
+ *   4. Add event normalization for server→client packets
+ *   5. Write tests that verify behavior matches JavaAdapter
+ * 
+ * Key Bedrock protocol differences to be aware of:
+ *   - UDP/RakNet transport (handled by bedrock-protocol, transparent to us)
+ *   - Position uses floats, not doubles
+ *   - Inventory uses ItemStackRequest transactions (not click-based)
+ *   - Block breaking uses PlayerAction packets with different action IDs
+ *   - Entity IDs are runtime IDs, not persistent
+ *   - Chat uses TextPacket with multiple message types
+ * 
+ * Status: Phase 1 (Connection, Movement, Chat) — implemented
+ *         Phase 2-4 — stubbed, see GitHub issues for work items
+ */
+
+import { EventEmitter } from 'events';
+import {
+  GameAdapter,
+  Edition,
+  ConnectionOptions,
+  PositionUpdate,
+  DigestAction,
+  PlaceAction,
+  InventoryTransaction,
+  BlockInfo,
+  EntityInfo,
+  ItemInfo,
+  WindowInfo,
+  ChatMessage,
+  AdapterEvents,
+} from '../types/GameAdapter';
+import { Vec3 } from 'vec3';
+
+// Type for the bedrock-protocol client
+type BedrockClient = any; // In production: import from 'bedrock-protocol'
+
+// Bedrock PlayerAction action IDs
+// See: https://github.com/Mojang/bedrock-protocol-docs
+const BedrockAction = {
+  START_BREAK: 0,
+  ABORT_BREAK: 1,
+  STOP_BREAK: 2,
+  // ... more action types in Phase 2+
+  START_SNEAK: 7,
+  STOP_SNEAK: 8,
+  START_SPRINT: 9,
+  STOP_SPRINT: 10,
+  START_JUMP: 11,
+  // Creative mode
+  CREATIVE_PLAYER_DESTROY_BLOCK: 16,
+} as const;
+
+export class BedrockAdapter extends EventEmitter implements GameAdapter {
+  readonly edition: Edition = 'bedrock';
+  private client: BedrockClient | null = null;
+  private _connected = false;
+  private runtimeEntityId: bigint = 0n;
+  private _ready = false; // true once start_game is received and runtimeEntityId is valid
+
+  get connected(): boolean {
+    return this._connected;
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Phase 1: Connection & Basics  ✅ IMPLEMENTED (reference for contributors)
+  // ══════════════════════════════════════════════════════════════════════════
+
+  async connect(options: ConnectionOptions): Promise<void> {
+    const bedrock = require('bedrock-protocol');
+
+    this.client = bedrock.createClient({
+      host: options.host,
+      port: options.port || 19132,
+      username: options.username,
+      offline: options.auth === 'offline',
+      // bedrock-protocol handles Xbox Live auth when offline=false
+    });
+
+    return new Promise((resolve, reject) => {
+      this.client!.once('join', () => {
+        this._connected = true;
+        this.emit('connected');
+      });
+
+      this.client!.once('spawn', () => {
+        this.emit('spawned');
+        resolve();
+      });
+
+      this.client!.once('error', (err: Error) => {
+        this.emit('error', err);
+        reject(err);
+      });
+
+      this.client!.on('close', () => {
+        this._connected = false;
+        this.emit('disconnected', 'Connection closed');
+      });
+
+      this.client!.on('disconnect', (packet: any) => {
+        this._connected = false;
+        this.emit('disconnected', packet.message || 'Kicked');
+      });
+
+      // ── Event normalization: Bedrock packets → AdapterEvents ─────────
+
+      /**
+       * Bedrock start_game packet contains the runtime entity ID
+       * we need for all subsequent player action packets.
+       */
+      this.client!.on('start_game', (packet: any) => {
+        this.runtimeEntityId = BigInt(packet.runtime_entity_id);
+        this._ready = true;
+      });
+
+      /**
+       * Chat normalization.
+       * Bedrock TextPacket has a 'type' field:
+       *   0 = raw, 1 = chat, 2 = translation, 3 = popup,
+       *   4 = jukebox_popup, 5 = tip, 6 = system, 7 = whisper,
+       *   8 = announcement, 9 = json_whisper, 10 = json
+       */
+      this.client!.on('text', (packet: any) => {
+        const message: ChatMessage = {
+          text: packet.message,
+          sender: packet.source_name || undefined,
+          type: this.normalizeBedrockChatType(packet.type),
+          timestamp: Date.now(),
+        };
+        this.emit('chat', message);
+      });
+
+      /**
+       * Position correction from server.
+       * Bedrock: 'move_player' or 'correct_player_move_prediction'
+       */
+      this.client!.on('move_player', (packet: any) => {
+        // Only handle if it's about us
+        if (BigInt(packet.runtime_id) === this.runtimeEntityId) {
+          const update: PositionUpdate = {
+            position: new Vec3(packet.position.x, packet.position.y, packet.position.z),
+            yaw: packet.yaw,
+            pitch: packet.pitch,
+            onGround: packet.on_ground ?? true,
+          };
+          this.emit('position', update);
+        }
+      });
+
+      /**
+       * Health update.
+       * Bedrock: 'update_attributes' packet with health/hunger attributes.
+       */
+      this.client!.on('update_attributes', (packet: any) => {
+        if (BigInt(packet.runtime_entity_id) === this.runtimeEntityId) {
+          let health = 20, food = 20, saturation = 5;
+          for (const attr of (packet.attributes || [])) {
+            switch (attr.name) {
+              case 'minecraft:health':
+                health = attr.current;
+                break;
+              case 'minecraft:player.hunger':
+                food = attr.current;
+                break;
+              case 'minecraft:player.saturation':
+                saturation = attr.current;
+                break;
+            }
+          }
+          this.emit('health', health, food, saturation);
+        }
+      });
+
+      this.client!.on('respawn', () => {
+        this.emit('respawn');
+      });
+
+      this.client!.on('death_info', () => {
+        this.emit('death');
+      });
+    });
+  }
+
+  async disconnect(reason?: string): Promise<void> {
+    if (this.client) {
+      this.client.close(reason || 'Disconnect requested');
+      this._connected = false;
+    }
+  }
+
+  /**
+   * Send chat message or command.
+   * 
+   * Bedrock: 'text' packet with type 1 (chat).
+   * Commands: 'command_request' packet.
+   */
+  sendChat(message: string): void {
+    this.requireConnection();
+    if (message.startsWith('/')) {
+      this.client!.write('command_request', {
+        command: message.slice(1),
+        internal: false,
+        version: 52, // command version
+        origin: {
+          type: 0, // player
+          uuid: '',
+          request_id: '',
+        },
+      });
+    } else {
+      this.client!.write('text', {
+        type: 'chat',
+        needs_translation: false,
+        source_name: this.client!.username || '',
+        message,
+        xuid: '',
+        platform_chat_id: '',
+        filtered_message: '',
+      });
+    }
+  }
+
+  /**
+   * Send position update.
+   * 
+   * Bedrock: 'move_player' packet.
+   * Note: Bedrock uses floats for position, Java uses doubles.
+   * bedrock-protocol handles the encoding.
+   */
+  sendPosition(update: PositionUpdate): void {
+    this.requireConnection();
+    this.requireEntityId();
+    this.client!.write('move_player', {
+      runtime_id: this.runtimeEntityId.toString(),
+      position: {
+        x: update.position.x,
+        y: update.position.y,
+        z: update.position.z,
+      },
+      pitch: update.pitch,
+      yaw: update.yaw,
+      head_yaw: update.yaw, // Bedrock has separate head yaw
+      mode: 'normal',       // normal, reset, teleport, rotation
+      on_ground: update.onGround,
+      riding_eid: 0n,
+      tick: 0n,
+    });
+  }
+
+  /**
+   * Arm swing animation.
+   * Bedrock: 'animate' packet with action_id.
+   */
+  sendArmSwing(_hand: 'main' | 'off' = 'main'): void {
+    this.requireConnection();
+    this.requireEntityId();
+    // Bedrock's 'animate' packet has no off-hand swing action — swing_arm is
+    // the only animation available regardless of hand. Off-hand item use is
+    // signalled through inventory_transaction, not the animate packet.
+    this.client!.write('animate', {
+      action_id: 'swing_arm',
+      runtime_entity_id: this.runtimeEntityId.toString(),
+    });
+  }
+
+  /**
+   * Sneak state.
+   * Bedrock: 'player_action' with START_SNEAK / STOP_SNEAK.
+   */
+  sendSneak(sneaking: boolean): void {
+    this.requireConnection();
+    this.requireEntityId();
+    this.client!.write('player_action', {
+      runtime_entity_id: this.runtimeEntityId.toString(),
+      action: sneaking ? 'start_sneak' : 'stop_sneak',
+      position: { x: 0, y: 0, z: 0 },
+      result_position: { x: 0, y: 0, z: 0 },
+      face: 0,
+    });
+  }
+
+  /**
+   * Sprint state.
+   * Bedrock: 'player_action' with START_SPRINT / STOP_SPRINT.
+   */
+  sendSprint(sprinting: boolean): void {
+    this.requireConnection();
+    this.requireEntityId();
+    this.client!.write('player_action', {
+      runtime_entity_id: this.runtimeEntityId.toString(),
+      action: sprinting ? 'start_sprint' : 'stop_sprint',
+      position: { x: 0, y: 0, z: 0 },
+      result_position: { x: 0, y: 0, z: 0 },
+      face: 0,
+    });
+  }
+
+  /**
+   * Jump.
+   * Bedrock actually has a player_action for jump (unlike Java).
+   */
+  sendJump(): void {
+    this.requireConnection();
+    this.requireEntityId();
+    this.client!.write('player_action', {
+      runtime_entity_id: this.runtimeEntityId.toString(),
+      action: 'jump',
+      position: { x: 0, y: 0, z: 0 },
+      result_position: { x: 0, y: 0, z: 0 },
+      face: 0,
+    });
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Phase 2: Block & Entity Interaction
+  // STATUS: Stubbed — see CONTRIBUTING.md for how to implement
+  //
+  // Key Bedrock differences:
+  //   - Block breaking: 'player_action' with START_BREAK/ABORT_BREAK/STOP_BREAK
+  //   - Block placing: 'inventory_transaction' with type 'item_use'
+  //     (NOT a separate place packet like Java)
+  //   - Entity interaction: 'inventory_transaction' with type 'item_use_on_entity'
+  // ══════════════════════════════════════════════════════════════════════════
+
+  /**
+   * Start digging a block.
+   * Bedrock: 'player_action' with action 'start_break'.
+   * 
+   * CONTRIBUTOR NOTE: Unlike Java's simple 'block_dig' packet, Bedrock
+   * also requires sending 'level_sound_event' for the breaking sound
+   * and tracking the break progress client-side.
+   */
+  sendDigStart(action: DigestAction): void {
+    this.requireConnection();
+    this.requireEntityId();
+    this.client!.write('player_action', {
+      runtime_entity_id: this.runtimeEntityId.toString(),
+      action: 'start_break',
+      position: {
+        x: action.position.x,
+        y: action.position.y,
+        z: action.position.z,
+      },
+      result_position: { x: 0, y: 0, z: 0 },
+      face: action.face,
+    });
+  }
+
+  sendDigCancel(action: DigestAction): void {
+    this.requireConnection();
+    this.requireEntityId();
+    this.client!.write('player_action', {
+      runtime_entity_id: this.runtimeEntityId.toString(),
+      action: 'abort_break',
+      position: {
+        x: action.position.x,
+        y: action.position.y,
+        z: action.position.z,
+      },
+      result_position: { x: 0, y: 0, z: 0 },
+      face: action.face,
+    });
+  }
+
+  sendDigFinish(action: DigestAction): void {
+    this.requireConnection();
+    this.requireEntityId();
+    this.client!.write('player_action', {
+      runtime_entity_id: this.runtimeEntityId.toString(),
+      action: 'stop_break',
+      position: {
+        x: action.position.x,
+        y: action.position.y,
+        z: action.position.z,
+      },
+      result_position: { x: 0, y: 0, z: 0 },
+      face: action.face,
+    });
+  }
+
+  /**
+   * Place a block.
+   * 
+   * CONTRIBUTOR NOTE: Bedrock handles block placement through
+   * 'inventory_transaction' with use_item type, NOT a dedicated
+   * block_place packet. This is one of the biggest Java→Bedrock
+   * differences. The transaction includes the held item, block
+   * position, face, and click position.
+   */
+  sendPlace(action: PlaceAction): void {
+    this.requireConnection();
+    this.requireEntityId();
+    this.client!.write('inventory_transaction', {
+      transaction: {
+        legacy: { type: 'legacy_request_id', request_id: 0 },
+        transaction_type: 'item_use',
+        actions: [],
+        transaction_data: {
+          action_type: 0, // 0 = click_block (place block on block face)
+          block_position: {
+            x: action.position.x,
+            y: action.position.y,
+            z: action.position.z,
+          },
+          face: action.face,
+          hotbar_slot: 0, // TODO: needs inventory tracking to use actual selected slot
+          held_item: { network_id: 0 }, // TODO: needs inventory tracking for actual held item
+          player_position: { x: 0, y: 0, z: 0 }, // TODO: needs position tracking
+          click_position: {
+            x: action.cursorX,
+            y: action.cursorY,
+            z: action.cursorZ,
+          },
+          block_runtime_id: 0,
+        },
+      },
+    });
+  }
+
+  /**
+   * Entity interaction.
+   * Bedrock: 'inventory_transaction' with item_use_on_entity type.
+   */
+  sendEntityInteract(entityId: number, sneaking: boolean): void {
+    this.requireConnection();
+    // TODO: Implement via inventory_transaction with item_use_on_entity
+    throw new Error('Phase 2: sendEntityInteract not yet implemented — see GitHub issue');
+  }
+
+  sendEntityAttack(entityId: number): void {
+    this.requireConnection();
+    // TODO: Implement via inventory_transaction with item_use_on_entity
+    // action_type: 'attack'
+    throw new Error('Phase 2: sendEntityAttack not yet implemented — see GitHub issue');
+  }
+
+  getBlock(_position: Vec3): BlockInfo | null {
+    throw new Error('Not yet implemented — requires prismarine-world Bedrock support');
+  }
+
+  getEntity(_entityId: number): EntityInfo | null {
+    throw new Error('Not yet implemented — requires entity tracker');
+  }
+
+  findBlocks(_options: any): Vec3[] {
+    throw new Error('Not yet implemented — requires prismarine-world Bedrock support');
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Phase 3: Inventory & Crafting
+  // STATUS: Stubbed — this is the HARDEST phase
+  //
+  // Key Bedrock differences:
+  //   - No click-based model. Uses ItemStackRequest / ItemStackResponse.
+  //   - Client proposes a transaction, server approves/rejects.
+  //   - Crafting is also done via ItemStackRequest with craft action.
+  //   - Container interactions use container_open / container_close packets.
+  // ══════════════════════════════════════════════════════════════════════════
+
+  async sendInventoryTransaction(transaction: InventoryTransaction): Promise<boolean> {
+    this.requireConnection();
+    // TODO: Implement via 'item_stack_request' packet
+    //
+    // Bedrock ItemStackRequest contains an array of "actions":
+    //   - Take: remove items from a slot
+    //   - Place: put items in a slot
+    //   - Swap: exchange two slots
+    //   - Drop: drop items
+    //   - Destroy: destroy items (creative)
+    //   - Consume: use up items (eating, etc.)
+    //   - Create: crafting output
+    //   - CraftRecipe: trigger a recipe
+    //
+    // The server responds with 'item_stack_response' confirming or rejecting.
+    //
+    // Example for a simple move:
+    // this.client!.write('item_stack_request', {
+    //   requests: [{
+    //     request_id: nextRequestId++,
+    //     actions: [
+    //       { type: 'take', count: item.count, source: { ... }, destination: { ... } },
+    //       { type: 'place', count: item.count, source: { ... }, destination: { ... } },
+    //     ]
+    //   }]
+    // });
+    throw new Error('Phase 3: sendInventoryTransaction not yet implemented — see GitHub issue');
+  }
+
+  sendWindowClose(windowId: number): void {
+    this.requireConnection();
+    this.client!.write('container_close', {
+      window_id: windowId,
+      server: false,
+    });
+  }
+
+  getInventory(): WindowInfo {
+    throw new Error('Not yet implemented');
+  }
+
+  getHeldItem(): ItemInfo | null {
+    throw new Error('Not yet implemented');
+  }
+
+  sendHotbarSelect(slot: number): void {
+    this.requireConnection();
+    this.requireEntityId();
+    this.client!.write('mob_equipment', {
+      runtime_entity_id: this.runtimeEntityId.toString(),
+      item: { network_id: 0 }, // TODO: actual held item
+      slot,
+      selected_slot: slot,
+      window_id: 'inventory',
+    });
+  }
+
+  sendUseItem(hand: 'main' | 'off' = 'main'): void {
+    this.requireConnection();
+    // TODO: Implement via inventory_transaction with item_use type
+    // action_type: 'use' (click in air, not on block)
+    throw new Error('Phase 3: sendUseItem not yet implemented — see GitHub issue');
+  }
+
+  sendDropItem(slot: number, full: boolean): void {
+    this.requireConnection();
+    // TODO: Implement via item_stack_request with Drop action
+    throw new Error('Phase 3: sendDropItem not yet implemented — see GitHub issue');
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Phase 4: Combat & Vehicles
+  // ══════════════════════════════════════════════════════════════════════════
+
+  sendMount(entityId: number): void {
+    // TODO: Bedrock uses 'interact' packet with action 'ride'
+    throw new Error('Phase 4: sendMount not yet implemented');
+  }
+
+  sendDismount(): void {
+    // TODO: Bedrock uses 'interact' packet with action 'leave_vehicle'
+    throw new Error('Phase 4: sendDismount not yet implemented');
+  }
+
+  sendSteerVehicle(sideways: number, forward: number, jump: boolean, unmount: boolean): void {
+    this.requireConnection();
+    this.client!.write('player_input', {
+      motion_x: sideways,
+      motion_z: forward,
+      jumping: jump,
+      sneaking: unmount,
+    });
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Escape Hatch
+  // ══════════════════════════════════════════════════════════════════════════
+
+  sendRaw(packetName: string, data: Record<string, unknown>): void {
+    this.requireConnection();
+    this.client!.write(packetName, data);
+  }
+
+  getProtocolClient(): unknown {
+    return this.client;
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Internal helpers
+  // ══════════════════════════════════════════════════════════════════════════
+
+  private requireConnection(): void {
+    if (!this.client || !this._connected) {
+      throw new Error('Not connected — call connect() first');
+    }
+  }
+
+  private requireEntityId(): void {
+    if (!this._ready) {
+      throw new Error('Entity ID not yet assigned — start_game packet has not been received');
+    }
+  }
+
+  private normalizeBedrockChatType(type: string | number): ChatMessage['type'] {
+    // Bedrock text packet types
+    const typeNum = typeof type === 'string' ? parseInt(type) : type;
+    switch (typeNum) {
+      case 1: return 'chat';
+      case 6: return 'system';
+      case 7: return 'whisper';
+      case 3: // popup
+      case 5: // tip
+        return 'action_bar';
+      default: return 'system';
+    }
+  }
+}

@@ -1,0 +1,56 @@
+version: '3.8'
+
+# Test infrastructure: both Minecraft editions running side by side
+# for behavioral equivalence testing.
+
+services:
+  # Java Edition server (Paper — lightweight, fast startup)
+  java-server:
+    image: itzg/minecraft-server:latest
+    environment:
+      EULA: "TRUE"
+      TYPE: "PAPER"
+      VERSION: "1.21"
+      ONLINE_MODE: "FALSE"         # No auth for testing
+      SPAWN_PROTECTION: 0
+      DIFFICULTY: "peaceful"
+      GAMEMODE: "creative"
+      LEVEL_TYPE: "flat"           # Predictable test world
+      MAX_PLAYERS: 5
+      VIEW_DISTANCE: 4
+      MEMORY: "1G"
+    ports:
+      - "25565:25565"
+    volumes:
+      - java-data:/data
+    healthcheck:
+      test: mc-health
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  # Bedrock Edition server (Official Bedrock Dedicated Server)
+  bedrock-server:
+    image: itzg/minecraft-bedrock-server:latest
+    environment:
+      EULA: "TRUE"
+      ONLINE_MODE: "false"         # No Xbox Live auth for testing
+      GAMEMODE: "creative"
+      DIFFICULTY: "peaceful"
+      LEVEL_TYPE: "flat"
+      MAX_PLAYERS: 5
+      VIEW_DISTANCE: 4
+      SERVER_PORT: 19132
+    ports:
+      - "19132:19132/udp"
+    volumes:
+      - bedrock-data:/data
+    healthcheck:
+      test: mc-monitor status-bedrock --host 127.0.0.1 --port 19132
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  java-data:
+  bedrock-data:
