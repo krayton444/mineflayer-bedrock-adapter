@@ -41,6 +41,7 @@ import {
   AdapterEvents,
 } from '../types/GameAdapter';
 import { Vec3 } from 'vec3';
+import { BedrockInventoryTracker } from '../inventory/BedrockInventoryTracker';
 
 // Type for the bedrock-protocol client
 type BedrockClient = any; // In production: import from 'bedrock-protocol'
@@ -67,6 +68,7 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
   private _connected = false;
   private runtimeEntityId: bigint = 0n;
   private _ready = false; // true once start_game is received and runtimeEntityId is valid
+  private inventory: BedrockInventoryTracker | null = null;
 
   get connected(): boolean {
     return this._connected;
@@ -86,6 +88,8 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
       offline: options.auth === 'offline',
       // bedrock-protocol handles Xbox Live auth when offline=false
     });
+
+    this.inventory = new BedrockInventoryTracker(this.client);
 
     return new Promise((resolve, reject) => {
       this.client!.once('join', () => {
@@ -432,17 +436,52 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
    * Entity interaction.
    * Bedrock: 'inventory_transaction' with item_use_on_entity type.
    */
-  sendEntityInteract(entityId: number, sneaking: boolean): void {
+  /**
+   * Entity right-click (interact).
+   * Bedrock: 'inventory_transaction' with item_use_on_entity, action_type 0.
+   */
+  sendEntityInteract(entityId: number, sneaking: boolean = false): void {
     this.requireConnection();
-    // TODO: Implement via inventory_transaction with item_use_on_entity
-    throw new Error('Phase 2: sendEntityInteract not yet implemented — see GitHub issue');
+    this.requireEntityId();
+    this.client!.write('inventory_transaction', {
+      transaction: {
+        legacy: { type: 'legacy_request_id', request_id: 0 },
+        transaction_type: 'item_use_on_entity',
+        actions: [],
+        transaction_data: {
+          runtime_entity_id: BigInt(entityId).toString(),
+          action_type: 0, // 0 = interact / right-click
+          slot: 0,
+          held_item: this.itemToWireFormat(this.inventory?.getHeldItem() ?? null),
+          player_position: { x: 0, y: 0, z: 0 },
+          clicked_position: { x: 0, y: 0, z: 0 },
+        },
+      },
+    });
   }
 
+  /**
+   * Entity left-click (attack).
+   * Bedrock: 'inventory_transaction' with item_use_on_entity, action_type 1.
+   */
   sendEntityAttack(entityId: number): void {
     this.requireConnection();
-    // TODO: Implement via inventory_transaction with item_use_on_entity
-    // action_type: 'attack'
-    throw new Error('Phase 2: sendEntityAttack not yet implemented — see GitHub issue');
+    this.requireEntityId();
+    this.client!.write('inventory_transaction', {
+      transaction: {
+        legacy: { type: 'legacy_request_id', request_id: 0 },
+        transaction_type: 'item_use_on_entity',
+        actions: [],
+        transaction_data: {
+          runtime_entity_id: BigInt(entityId).toString(),
+          action_type: 1, // 1 = attack / left-click
+          slot: 0,
+          held_item: this.itemToWireFormat(this.inventory?.getHeldItem() ?? null),
+          player_position: { x: 0, y: 0, z: 0 },
+          clicked_position: { x: 0, y: 0, z: 0 },
+        },
+      },
+    });
   }
 
   getBlock(_position: Vec3): BlockInfo | null {
@@ -506,30 +545,53 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
   }
 
   getInventory(): WindowInfo {
-    throw new Error('Not yet implemented');
+    if (!this.inventory) {
+      throw new Error('Not connected — inventory tracker not initialised');
+    }
+    return this.inventory.getInventory();
   }
 
   getHeldItem(): ItemInfo | null {
-    throw new Error('Not yet implemented');
+    return this.inventory?.getHeldItem() ?? null;
   }
 
   sendHotbarSelect(slot: number): void {
     this.requireConnection();
     this.requireEntityId();
+    this.inventory?.setHotbarSlot(slot);
     this.client!.write('mob_equipment', {
       runtime_entity_id: this.runtimeEntityId.toString(),
-      item: { network_id: 0 }, // TODO: actual held item
+      item: this.itemToWireFormat(this.inventory?.getHeldItem() ?? null),
       slot,
       selected_slot: slot,
       window_id: 'inventory',
     });
   }
 
-  sendUseItem(hand: 'main' | 'off' = 'main'): void {
+  /**
+   * Use/activate held item in air (right-click in air).
+   * Bedrock: 'inventory_transaction' with item_use, action_type 1.
+   */
+  sendUseItem(_hand: 'main' | 'off' = 'main'): void {
     this.requireConnection();
-    // TODO: Implement via inventory_transaction with item_use type
-    // action_type: 'use' (click in air, not on block)
-    throw new Error('Phase 3: sendUseItem not yet implemented — see GitHub issue');
+    this.requireEntityId();
+    this.client!.write('inventory_transaction', {
+      transaction: {
+        legacy: { type: 'legacy_request_id', request_id: 0 },
+        transaction_type: 'item_use',
+        actions: [],
+        transaction_data: {
+          action_type: 1, // 1 = use in air (0 = click_block, 2 = destroy_block)
+          block_position: { x: 0, y: 0, z: 0 },
+          face: -1,
+          hotbar_slot: 0,
+          held_item: this.itemToWireFormat(this.inventory?.getHeldItem() ?? null),
+          player_position: { x: 0, y: 0, z: 0 },
+          click_position: { x: 0, y: 0, z: 0 },
+          block_runtime_id: 0,
+        },
+      },
+    });
   }
 
   sendDropItem(slot: number, full: boolean): void {
@@ -578,6 +640,20 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
   // ══════════════════════════════════════════════════════════════════════════
   // Internal helpers
   // ══════════════════════════════════════════════════════════════════════════
+
+  /**
+   * Convert a nullable ItemInfo into the wire format expected by bedrock-protocol
+   * for held_item fields inside inventory_transaction and mob_equipment packets.
+   */
+  private itemToWireFormat(item: ItemInfo | null): Record<string, unknown> {
+    if (!item) return { network_id: 0 };
+    return {
+      network_id: item.type,
+      count: item.count,
+      metadata: item.metadata,
+      ...(item.nbt ? { nbt: item.nbt } : {}),
+    };
+  }
 
   private requireConnection(): void {
     if (!this.client || !this._connected) {
