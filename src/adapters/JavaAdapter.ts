@@ -18,7 +18,7 @@ import {
   Edition,
   ConnectionOptions,
   PositionUpdate,
-  DigestAction,
+  DigAction,
   PlaceAction,
   InventoryTransaction,
   BlockInfo,
@@ -55,15 +55,21 @@ export class JavaAdapter extends EventEmitter implements GameAdapter {
       username: options.username,
       auth: options.auth,
       version: options.version,
+      disableChatSigning: true, // Required for offline mode in 1.19+
     });
 
     return new Promise((resolve, reject) => {
-      this.client!.once('login', () => {
+      // In 1.21+, event order is: playerJoin → spawn → login
+      // We must set _connected before spawn resolves the promise,
+      // otherwise callers get "Not connected" immediately after connect().
+      this.client!.once('playerJoin', () => {
         this._connected = true;
         this.emit('connected');
       });
 
       this.client!.once('spawn', () => {
+        // Ensure _connected is set even if playerJoin didn't fire (older versions)
+        this._connected = true;
         this.emit('spawned');
         resolve();
       });
@@ -80,11 +86,23 @@ export class JavaAdapter extends EventEmitter implements GameAdapter {
 
       // ── Event normalization: packets → AdapterEvents ─────────────────
 
-      this.client!.on('chat', (packet: any) => {
+      // minecraft-protocol 1.19+ emits 'playerChat' and 'systemChat'
+      // instead of the legacy 'chat' event.
+      this.client!.on('playerChat', (packet: any) => {
         const message: ChatMessage = {
-          text: packet.message,
-          sender: packet.sender,
-          type: this.normalizeJavaChatType(packet.position),
+          text: packet.plainMessage || packet.formattedMessage || packet.unsignedContent || '',
+          sender: packet.senderName || packet.sender,
+          type: 'chat',
+          timestamp: Date.now(),
+        };
+        this.emit('chat', message);
+      });
+
+      this.client!.on('systemChat', (packet: any) => {
+        const message: ChatMessage = {
+          text: packet.content || packet.formattedMessage || '',
+          sender: undefined,
+          type: packet.isActionBar ? 'action_bar' : 'system',
           timestamp: Date.now(),
         };
         this.emit('chat', message);
@@ -129,17 +147,9 @@ export class JavaAdapter extends EventEmitter implements GameAdapter {
    */
   sendChat(message: string): void {
     this.requireConnection();
-    if (message.startsWith('/')) {
-      this.client!.write('chat_command', {
-        command: message.slice(1),
-        timestamp: BigInt(Date.now()),
-      });
-    } else {
-      this.client!.write('chat_message', {
-        message,
-        timestamp: BigInt(Date.now()),
-      });
-    }
+    // Use the protocol library's built-in chat() method which handles
+    // message signing, timestamps, and version-specific packet formats.
+    this.client!.chat(message);
   }
 
   /**
@@ -216,7 +226,7 @@ export class JavaAdapter extends EventEmitter implements GameAdapter {
    * Start digging a block.
    * Java: 'block_dig' with status 0 (started_digging), position, face.
    */
-  sendDigStart(action: DigestAction): void {
+  sendDigStart(action: DigAction): void {
     this.requireConnection();
     this.client!.write('block_dig', {
       status: 0, // started_digging
@@ -234,7 +244,7 @@ export class JavaAdapter extends EventEmitter implements GameAdapter {
    * Cancel digging.
    * Java: 'block_dig' with status 1 (cancelled_digging).
    */
-  sendDigCancel(action: DigestAction): void {
+  sendDigCancel(action: DigAction): void {
     this.requireConnection();
     this.client!.write('block_dig', {
       status: 1, // cancelled_digging
@@ -252,7 +262,7 @@ export class JavaAdapter extends EventEmitter implements GameAdapter {
    * Finish digging.
    * Java: 'block_dig' with status 2 (finished_digging).
    */
-  sendDigFinish(action: DigestAction): void {
+  sendDigFinish(action: DigAction): void {
     this.requireConnection();
     this.client!.write('block_dig', {
       status: 2, // finished_digging

@@ -10,6 +10,7 @@
     "test:java": "mocha --require ts-node/register --timeout 30000 'test/adapters/java/**/*.test.ts'",
     "test:bedrock": "mocha --require ts-node/register --timeout 30000 'test/adapters/bedrock/**/*.test.ts'",
     "test:shared": "mocha --require ts-node/register --timeout 30000 'test/adapters/shared/**/*.test.ts'",
+    "evaluate": "ts-node scripts/evaluate.ts",
     "lint": "eslint src/ test/",
     "docker:up": "docker compose up -d",
     "docker:down": "docker compose down",

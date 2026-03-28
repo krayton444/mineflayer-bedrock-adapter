@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  build-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run lint
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test -- --grep "BedrockAdapter|BedrockInventoryTracker"
+
+  behavioral-tests:
+    runs-on: ubuntu-latest
+    needs: [build-lint, unit-tests]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Start test servers
+        run: docker compose up -d
+
+      - name: Wait for servers to be healthy
+        run: |
+          echo "Waiting for Java and Bedrock servers..."
+          for i in $(seq 1 36); do
+            java_health=$(docker inspect --format='{{.State.Health.Status}}' mineflayer-bedrock-adapter-java-server-1 2>/dev/null || echo "not found")
+            bedrock_health=$(docker inspect --format='{{.State.Health.Status}}' mineflayer-bedrock-adapter-bedrock-server-1 2>/dev/null || echo "not found")
+            echo "  Attempt $i: java=$java_health bedrock=$bedrock_health"
+            if [ "$java_health" = "healthy" ] && [ "$bedrock_health" = "healthy" ]; then
+              echo "Both servers healthy!"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Servers did not become healthy within 3 minutes"
+          docker compose logs
+          exit 1
+
+      - name: Run shared behavioral tests
+        run: npm run test:shared
+
+      - name: Run evaluator
+        run: npx ts-node scripts/evaluate.ts --format json > evaluation-report.json
+
+      - name: Upload evaluation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation-report
+          path: evaluation-report.json
+
+      - name: Stop test servers
+        if: always()
+        run: docker compose down

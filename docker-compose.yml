@@ -1,16 +1,20 @@
-version: '3.8'
-
 # Test infrastructure: both Minecraft editions running side by side
 # for behavioral equivalence testing.
+#
+# Version pinning:
+#   Java:    1.21.1 — minecraft-protocol@1.64 supports up to 1.21.11
+#   Bedrock: 1.26.0 — bedrock-protocol@3.53 supports up to 1.26.0 (protocol 924)
+#
+# Do NOT use 'latest' — newer server versions may exceed protocol lib support.
 
 services:
-  # Java Edition server (Paper — lightweight, fast startup)
+  # Java Edition server (Vanilla — most compatible with minecraft-protocol)
   java-server:
     image: itzg/minecraft-server:latest
     environment:
       EULA: "TRUE"
-      TYPE: "PAPER"
-      VERSION: "1.21"
+      TYPE: "VANILLA"
+      VERSION: "1.21.1"
       ONLINE_MODE: "FALSE"         # No auth for testing
       SPAWN_PROTECTION: 0
       DIFFICULTY: "peaceful"
@@ -34,6 +38,7 @@ services:
     image: itzg/minecraft-bedrock-server:latest
     environment:
       EULA: "TRUE"
+      VERSION: "1.21.51.02"        # BDS release for Bedrock 1.21.51 — bedrock-protocol supports 1.21.50 (protocol 766)
       ONLINE_MODE: "false"         # No Xbox Live auth for testing
       GAMEMODE: "creative"
       DIFFICULTY: "peaceful"
