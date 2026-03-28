@@ -42,6 +42,7 @@ import {
 } from '../types/GameAdapter';
 import { Vec3 } from 'vec3';
 import { BedrockInventoryTracker } from '../inventory/BedrockInventoryTracker';
+import { BedrockEntityTracker } from '../entities/BedrockEntityTracker';
 
 // Type for the bedrock-protocol client
 type BedrockClient = any; // In production: import from 'bedrock-protocol'
@@ -53,6 +54,7 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
   private runtimeEntityId: bigint = 0n;
   private _ready = false; // true once start_game is received and runtimeEntityId is valid
   private inventory: BedrockInventoryTracker | null = null;
+  private entityTracker: BedrockEntityTracker | null = null;
   private currentPosition: Vec3 = new Vec3(0, 0, 0);
   private currentYaw: number = 0;
   private currentPitch: number = 0;
@@ -78,6 +80,7 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
     });
 
     this.inventory = new BedrockInventoryTracker(this.client);
+    this.entityTracker = new BedrockEntityTracker(this.client, this);
 
     return new Promise((resolve, reject) => {
       this.client!.once('join', () => {
@@ -489,8 +492,8 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
     throw new Error('Not yet implemented — requires prismarine-world Bedrock support');
   }
 
-  getEntity(_entityId: number): EntityInfo | null {
-    throw new Error('Not yet implemented — requires entity tracker');
+  getEntity(entityId: number): EntityInfo | null {
+    return this.entityTracker?.getEntity(entityId) ?? null;
   }
 
   findBlocks(_options: any): Vec3[] {

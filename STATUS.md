@@ -19,7 +19,7 @@ Tracks every GameAdapter method's implementation status in BedrockAdapter.
 | sendEntityInteract | 2 | done | - | - | inventory_transaction item_use_on_entity |
 | sendEntityAttack | 2 | done | - | - | inventory_transaction item_use_on_entity |
 | getBlock | 2 | not-started | - | - | Needs prismarine-world Bedrock support |
-| getEntity | 2 | not-started | - | - | Needs entity tracker |
+| getEntity | 2 | done | - | - | Via BedrockEntityTracker |
 | findBlocks | 2 | not-started | - | - | Needs prismarine-world Bedrock support |
 | sendInventoryTransaction | 3 | done | - | - | move/drop/swap/use/craft via item_stack_request |
 | sendWindowClose | 3 | done | - | - | container_close packet |
