@@ -96,7 +96,7 @@ export interface PositionUpdate {
   onGround: boolean;
 }
 
-export interface DigestAction {
+export interface DigAction {
   position: Vec3;
   face: number;           // 0-5 block face
 }
@@ -187,13 +187,13 @@ export interface GameAdapter extends EventEmitter {
   // ── Phase 2: Block & Entity Interaction ──────────────────────────────────
 
   /** Start digging a block */
-  sendDigStart(action: DigestAction): void;
+  sendDigStart(action: DigAction): void;
 
   /** Cancel digging */
-  sendDigCancel(action: DigestAction): void;
+  sendDigCancel(action: DigAction): void;
 
   /** Finish digging (Java: sends finish packet; Bedrock: may be implicit) */
-  sendDigFinish(action: DigestAction): void;
+  sendDigFinish(action: DigAction): void;
 
   /** Place a block */
   sendPlace(action: PlaceAction): void;

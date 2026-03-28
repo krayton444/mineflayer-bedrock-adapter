@@ -30,7 +30,7 @@ import {
   Edition,
   ConnectionOptions,
   PositionUpdate,
-  DigestAction,
+  DigAction,
   PlaceAction,
   InventoryTransaction,
   BlockInfo,
@@ -46,22 +46,6 @@ import { BedrockInventoryTracker } from '../inventory/BedrockInventoryTracker';
 // Type for the bedrock-protocol client
 type BedrockClient = any; // In production: import from 'bedrock-protocol'
 
-// Bedrock PlayerAction action IDs
-// See: https://github.com/Mojang/bedrock-protocol-docs
-const BedrockAction = {
-  START_BREAK: 0,
-  ABORT_BREAK: 1,
-  STOP_BREAK: 2,
-  // ... more action types in Phase 2+
-  START_SNEAK: 7,
-  STOP_SNEAK: 8,
-  START_SPRINT: 9,
-  STOP_SPRINT: 10,
-  START_JUMP: 11,
-  // Creative mode
-  CREATIVE_PLAYER_DESTROY_BLOCK: 16,
-} as const;
-
 export class BedrockAdapter extends EventEmitter implements GameAdapter {
   readonly edition: Edition = 'bedrock';
   private client: BedrockClient | null = null;
@@ -69,6 +53,9 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
   private runtimeEntityId: bigint = 0n;
   private _ready = false; // true once start_game is received and runtimeEntityId is valid
   private inventory: BedrockInventoryTracker | null = null;
+  private currentPosition: Vec3 = new Vec3(0, 0, 0);
+  private currentYaw: number = 0;
+  private currentPitch: number = 0;
 
   get connected(): boolean {
     return this._connected;
@@ -86,6 +73,7 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
       port: options.port || 19132,
       username: options.username,
       offline: options.auth === 'offline',
+      version: options.version,  // Must match server version to avoid outdatedServer disconnect
       // bedrock-protocol handles Xbox Live auth when offline=false
     });
 
@@ -126,6 +114,13 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
       this.client!.on('start_game', (packet: any) => {
         this.runtimeEntityId = BigInt(packet.runtime_entity_id);
         this._ready = true;
+        if (packet.player_position) {
+          this.currentPosition = new Vec3(
+            packet.player_position.x,
+            packet.player_position.y,
+            packet.player_position.z,
+          );
+        }
       });
 
       /**
@@ -158,6 +153,9 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
             pitch: packet.pitch,
             onGround: packet.on_ground ?? true,
           };
+          this.currentPosition = update.position;
+          this.currentYaw = update.yaw;
+          this.currentPitch = update.pitch;
           this.emit('position', update);
         }
       });
@@ -245,6 +243,9 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
   sendPosition(update: PositionUpdate): void {
     this.requireConnection();
     this.requireEntityId();
+    this.currentPosition = update.position;
+    this.currentYaw = update.yaw;
+    this.currentPitch = update.pitch;
     this.client!.write('move_player', {
       runtime_id: this.runtimeEntityId.toString(),
       position: {
@@ -345,7 +346,7 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
    * also requires sending 'level_sound_event' for the breaking sound
    * and tracking the break progress client-side.
    */
-  sendDigStart(action: DigestAction): void {
+  sendDigStart(action: DigAction): void {
     this.requireConnection();
     this.requireEntityId();
     this.client!.write('player_action', {
@@ -361,7 +362,7 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
     });
   }
 
-  sendDigCancel(action: DigestAction): void {
+  sendDigCancel(action: DigAction): void {
     this.requireConnection();
     this.requireEntityId();
     this.client!.write('player_action', {
@@ -377,7 +378,7 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
     });
   }
 
-  sendDigFinish(action: DigestAction): void {
+  sendDigFinish(action: DigAction): void {
     this.requireConnection();
     this.requireEntityId();
     this.client!.write('player_action', {
@@ -418,9 +419,9 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
             z: action.position.z,
           },
           face: action.face,
-          hotbar_slot: 0, // TODO: needs inventory tracking to use actual selected slot
-          held_item: { network_id: 0 }, // TODO: needs inventory tracking for actual held item
-          player_position: { x: 0, y: 0, z: 0 }, // TODO: needs position tracking
+          hotbar_slot: this.inventory?.getCurrentHotbarSlot() ?? 0,
+          held_item: this.itemToWireFormat(this.inventory?.getHeldItem() ?? null),
+          player_position: this.positionWire,
           click_position: {
             x: action.cursorX,
             y: action.cursorY,
@@ -453,7 +454,7 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
           action_type: 0, // 0 = interact / right-click
           slot: 0,
           held_item: this.itemToWireFormat(this.inventory?.getHeldItem() ?? null),
-          player_position: { x: 0, y: 0, z: 0 },
+          player_position: this.positionWire,
           clicked_position: { x: 0, y: 0, z: 0 },
         },
       },
@@ -477,7 +478,7 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
           action_type: 1, // 1 = attack / left-click
           slot: 0,
           held_item: this.itemToWireFormat(this.inventory?.getHeldItem() ?? null),
-          player_position: { x: 0, y: 0, z: 0 },
+          player_position: this.positionWire,
           clicked_position: { x: 0, y: 0, z: 0 },
         },
       },
@@ -509,31 +510,83 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
 
   async sendInventoryTransaction(transaction: InventoryTransaction): Promise<boolean> {
     this.requireConnection();
-    // TODO: Implement via 'item_stack_request' packet
-    //
-    // Bedrock ItemStackRequest contains an array of "actions":
-    //   - Take: remove items from a slot
-    //   - Place: put items in a slot
-    //   - Swap: exchange two slots
-    //   - Drop: drop items
-    //   - Destroy: destroy items (creative)
-    //   - Consume: use up items (eating, etc.)
-    //   - Create: crafting output
-    //   - CraftRecipe: trigger a recipe
-    //
-    // The server responds with 'item_stack_response' confirming or rejecting.
-    //
-    // Example for a simple move:
-    // this.client!.write('item_stack_request', {
-    //   requests: [{
-    //     request_id: nextRequestId++,
-    //     actions: [
-    //       { type: 'take', count: item.count, source: { ... }, destination: { ... } },
-    //       { type: 'place', count: item.count, source: { ... }, destination: { ... } },
-    //     ]
-    //   }]
-    // });
-    throw new Error('Phase 3: sendInventoryTransaction not yet implemented — see GitHub issue');
+    if (!this.inventory) {
+      throw new Error('Inventory tracker not initialised');
+    }
+
+    const requestId = this.inventory.nextRequestId();
+    let request;
+
+    switch (transaction.type) {
+      case 'move': {
+        const count = transaction.count ?? transaction.item.count;
+        request = this.inventory.buildMoveRequest(
+          requestId,
+          count,
+          transaction.sourceWindow,
+          transaction.sourceSlot,
+          transaction.destWindow ?? transaction.sourceWindow,
+          transaction.destSlot ?? 0,
+        );
+        break;
+      }
+
+      case 'drop': {
+        const count = transaction.count ?? transaction.item.count;
+        request = this.inventory.buildDropRequest(
+          requestId,
+          count,
+          transaction.sourceWindow,
+          transaction.sourceSlot,
+        );
+        break;
+      }
+
+      case 'swap': {
+        request = {
+          request_id: requestId,
+          actions: [{
+            type: 'swap' as const,
+            source: { container_id: transaction.sourceWindow, slot: transaction.sourceSlot },
+            destination: { container_id: transaction.destWindow ?? transaction.sourceWindow, slot: transaction.destSlot ?? 0 },
+          }],
+        };
+        break;
+      }
+
+      case 'use': {
+        // Item use (eating, drinking, etc.) — consume action
+        request = {
+          request_id: requestId,
+          actions: [{
+            type: 'consume' as const,
+            count: transaction.count ?? 1,
+            source: { container_id: transaction.sourceWindow, slot: transaction.sourceSlot },
+          }],
+        };
+        break;
+      }
+
+      case 'craft': {
+        // Crafting — requires recipe ID in the item metadata
+        request = {
+          request_id: requestId,
+          actions: [{
+            type: 'craft_recipe' as const,
+            recipe_network_id: transaction.item.type,
+          }],
+        };
+        break;
+      }
+
+      default:
+        throw new Error(`Unknown transaction type: ${(transaction as any).type}`);
+    }
+
+    // Send the request and wait for server confirmation
+    const resultPromise = this.inventory.trackRequest(requestId);
+    this.client!.write('item_stack_request', { requests: [request] });
+    return resultPromise;
   }
 
   sendWindowClose(windowId: number): void {
@@ -584,9 +637,9 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
           action_type: 1, // 1 = use in air (0 = click_block, 2 = destroy_block)
           block_position: { x: 0, y: 0, z: 0 },
           face: -1,
-          hotbar_slot: 0,
+          hotbar_slot: this.inventory?.getCurrentHotbarSlot() ?? 0,
           held_item: this.itemToWireFormat(this.inventory?.getHeldItem() ?? null),
-          player_position: { x: 0, y: 0, z: 0 },
+          player_position: this.positionWire,
           click_position: { x: 0, y: 0, z: 0 },
           block_runtime_id: 0,
         },
@@ -596,8 +649,23 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
 
   sendDropItem(slot: number, full: boolean): void {
     this.requireConnection();
-    // TODO: Implement via item_stack_request with Drop action
-    throw new Error('Phase 3: sendDropItem not yet implemented — see GitHub issue');
+    if (!this.inventory) {
+      throw new Error('Inventory tracker not initialised');
+    }
+
+    const inv = this.inventory.getInventory();
+    const item = inv.slots[slot];
+    const count = full ? (item?.count ?? 1) : 1;
+
+    const requestId = this.inventory.nextRequestId();
+    const request = this.inventory.buildDropRequest(
+      requestId,
+      count,
+      0, // player inventory container ID
+      slot,
+    );
+
+    this.client!.write('item_stack_request', { requests: [request] });
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -605,13 +673,23 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
   // ══════════════════════════════════════════════════════════════════════════
 
   sendMount(entityId: number): void {
-    // TODO: Bedrock uses 'interact' packet with action 'ride'
-    throw new Error('Phase 4: sendMount not yet implemented');
+    this.requireConnection();
+    this.requireEntityId();
+    this.client!.write('interact', {
+      action: 'ride',
+      runtime_entity_id: BigInt(entityId).toString(),
+      position: this.positionWire,
+    });
   }
 
   sendDismount(): void {
-    // TODO: Bedrock uses 'interact' packet with action 'leave_vehicle'
-    throw new Error('Phase 4: sendDismount not yet implemented');
+    this.requireConnection();
+    this.requireEntityId();
+    this.client!.write('interact', {
+      action: 'leave_vehicle',
+      runtime_entity_id: this.runtimeEntityId.toString(),
+      position: this.positionWire,
+    });
   }
 
   sendSteerVehicle(sideways: number, forward: number, jump: boolean, unmount: boolean): void {
@@ -653,6 +731,10 @@ export class BedrockAdapter extends EventEmitter implements GameAdapter {
       metadata: item.metadata,
       ...(item.nbt ? { nbt: item.nbt } : {}),
     };
+  }
+
+  private get positionWire(): { x: number; y: number; z: number } {
+    return { x: this.currentPosition.x, y: this.currentPosition.y, z: this.currentPosition.z };
   }
 
   private requireConnection(): void {

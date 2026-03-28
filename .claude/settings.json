@@ -1,5 +1,16 @@
 {
   "permissions": {
     "defaultMode": "bypassPermissions"
+  },
+  "env": {
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"
+  },
+  "hooks": {
+    "TaskCompleted": [
+      {
+        "command": "npm run build && npm run lint",
+        "timeout": 60000
+      }
+    ]
   }
 }

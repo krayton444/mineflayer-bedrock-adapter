@@ -107,6 +107,11 @@ export class BedrockInventoryTracker {
     return this.slots[this.currentHotbarSlot] ?? null;
   }
 
+  /** Returns the currently selected hotbar slot index. */
+  getCurrentHotbarSlot(): number {
+    return this.currentHotbarSlot;
+  }
+
   /** Called by BedrockAdapter.sendHotbarSelect to keep tracker in sync. */
   setHotbarSlot(slot: number): void {
     this.currentHotbarSlot = slot;
